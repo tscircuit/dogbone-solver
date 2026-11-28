@@ -1,13 +1,15 @@
-import { BaseSolver } from "@tscircuit/solver-utils"
 import {
   matchComponentDogboneViaSites,
   type PreparedBus,
-  type DogboneViaSiteGeometryRules,
 } from "@tscircuit/fanout-solver"
+import { BaseSolver } from "@tscircuit/solver-utils"
 import { layer_ref, type PcbPort, type SourceTrace } from "circuit-json"
 import type { GraphicsObject } from "graphics-debug"
-import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
+import { getBoardEdgeObstacles } from "./get-board-edge-obstacles"
+import { getExistingTraceBlockers } from "./get-existing-trace-blockers"
 import { getViaBoardLayers } from "./get-via-board-layers"
+import { isComponentSmtPad } from "./is-component-smt-pad"
+import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
 
 /** Serializable board-world points in mm: +X right, +Y up, +Z above,
  * right-handed. Pad placement/rotation/reflection has already been applied. */
@@ -111,34 +113,29 @@ export class DogboneFanoutSolver extends BaseSolver {
     const holeClearance =
       input.minViaHoleEdgeToViaHoleEdgeClearance ?? clearance
     this.sources = input.connections.map((connection) => {
-      const point = connection.pointsToConnect.find(
-        (point) =>
-          point.pcb_port_id &&
-          input.obstacles.some(
-            (pad) =>
-              pad.componentId &&
-              Math.hypot(pad.center.x - point.x, pad.center.y - point.y) < 1e-6,
-          ),
-      )
-      if (!point?.pcb_port_id)
-        throw new Error(
-          `Dogbone connection ${connection.name} has no source pad`,
+      for (const point of connection.pointsToConnect) {
+        if (!point.pcb_port_id) continue
+        const pad = input.obstacles.find(
+          (obstacle) =>
+            isComponentSmtPad(obstacle, point.layer) &&
+            Math.hypot(
+              obstacle.center.x - point.x,
+              obstacle.center.y - point.y,
+            ) < 1e-6,
         )
-      const pad = input.obstacles.find(
-        (pad) =>
-          pad.componentId &&
-          Math.hypot(pad.center.x - point.x, pad.center.y - point.y) < 1e-6,
-      )!
-      return {
-        port: {
-          pcb_port_id: point.pcb_port_id,
-          pcb_component_id: pad.componentId!,
-          x: point.x,
-          y: point.y,
-          layers: [layer_ref.parse(point.layer)],
-        },
-        sourceTraceId: connection.source_trace_id,
+        if (!pad) continue
+        return {
+          port: {
+            pcb_port_id: point.pcb_port_id,
+            pcb_component_id: pad.componentId!,
+            x: point.x,
+            y: point.y,
+            layers: [layer_ref.parse(point.layer)],
+          },
+          sourceTraceId: connection.source_trace_id,
+        }
       }
+      throw new Error(`Dogbone connection ${connection.name} has no source pad`)
     })
     const sources = this.sources
     const layers = getViaBoardLayers(input.layerCount)
@@ -154,6 +151,7 @@ export class DogboneFanoutSolver extends BaseSolver {
       const sourceObstacle = input.obstacles.find(
         (obstacle) =>
           obstacle.componentId === port.pcb_component_id &&
+          isComponentSmtPad(obstacle, port.layers[0]) &&
           Math.hypot(obstacle.center.x - port.x, obstacle.center.y - port.y) <
             1e-6,
       )
@@ -171,11 +169,15 @@ export class DogboneFanoutSolver extends BaseSolver {
           "Dogbone fanout requires a legal layer distinct from the source pad",
         )
       let bus = buses.find(
-        (bus) => bus.componentId === sourceObstacle.componentId,
+        (bus) =>
+          bus.componentId === sourceObstacle.componentId &&
+          bus.connections[0]?.sourceLayer === sourceLayer,
       )
       if (!bus) {
         const pads = input.obstacles.filter(
-          (obstacle) => obstacle.componentId === sourceObstacle.componentId,
+          (obstacle) =>
+            obstacle.componentId === sourceObstacle.componentId &&
+            isComponentSmtPad(obstacle, sourceLayer),
         )
         const xs = [
           ...new Set(pads.map((pad) => Math.round(pad.center.x * 1e6) / 1e6)),
@@ -185,10 +187,8 @@ export class DogboneFanoutSolver extends BaseSolver {
         ].sort((a, b) => a - b)
         if (xs.length < 2 || ys.length < 2)
           throw new Error("Dogbone fanout requires a two-dimensional pad grid")
-        const pitch = (coordinates: number[]) =>
-          Math.min(...coordinates.slice(1).map((v, i) => v - coordinates[i]!))
         bus = {
-          busId: sourceObstacle.componentId!,
+          busId: `${sourceObstacle.componentId!}_${sourceLayer}`,
           componentId: sourceObstacle.componentId!,
           componentObstacles: pads,
           connections: [],
@@ -204,8 +204,8 @@ export class DogboneFanoutSolver extends BaseSolver {
           sharedBoundary: input.bounds,
           xCoordinates: xs,
           yCoordinates: ys,
-          pitchX: pitch(xs),
-          pitchY: pitch(ys),
+          pitchX: Math.min(...xs.slice(1).map((x, idx) => x - xs[idx]!)),
+          pitchY: Math.min(...ys.slice(1).map((y, idx) => y - ys[idx]!)),
         }
         buses.push(bus)
       }
@@ -227,91 +227,29 @@ export class DogboneFanoutSolver extends BaseSolver {
       return { sourceTraceId, port, sourceLayer, targetLayer }
     })
     const sites = this.sites
-    const blockingSegments: NonNullable<
-      DogboneViaSiteGeometryRules["blockingSegments"]
-    >[number][] = []
-    const blockingVias: NonNullable<
-      DogboneViaSiteGeometryRules["blockingVias"]
-    >[number][] = []
-    // Earlier phases own immutable copper. Share sites only with an explicitly
-    // matching net; unnamed traces must never accidentally become same-net.
-    for (const [traceIndex, trace] of (input.traces ?? []).entries()) {
-      const aliases = [trace.connection_name, trace.source_trace_id].filter(
-        Boolean,
-      )
-      const owner = input.connections.findIndex((connection) =>
-        [connection.name, connection.source_trace_id].some(
-          (id) => id && aliases.includes(id),
-        ),
-      )
-      const connectionIndex = owner >= 0 ? owner : -traceIndex - 1
-      for (const [index, point] of trace.route.entries()) {
-        const prior = trace.route[index - 1]
-        if (
-          point.route_type === "wire" &&
-          prior?.route_type === "wire" &&
-          point.layer === prior.layer
-        ) {
-          blockingSegments.push({
-            connectionIndex,
-            segment: {
-              start: prior,
-              end: point,
-              width: Math.max(prior.width, point.width),
-              layer: point.layer,
-            },
-          })
-        } else if (point.route_type === "via" && prior?.route_type === "wire") {
-          blockingSegments.push({
-            connectionIndex,
-            segment: {
-              start: prior,
-              end: point,
-              width: prior.width,
-              layer: prior.layer,
-            },
-          })
-        } else if (point.route_type === "wire" && prior?.route_type === "via") {
-          blockingSegments.push({
-            connectionIndex,
-            segment: {
-              start: prior,
-              end: point,
-              width: point.width,
-              layer: point.layer,
-            },
-          })
-        }
-        // The barrel still blocks every spanned layer when it also terminates
-        // a segment. Logical endpoints alone do not describe its copper land.
-        if (point.route_type === "via") {
-          const from = layers.indexOf(
-            point.from_layer as (typeof layers)[number],
-          )
-          const to = layers.indexOf(point.to_layer as (typeof layers)[number])
-          blockingVias.push({
-            connectionIndex,
-            center: point,
-            diameter: point.via_diameter ?? viaDiameter,
-            spanLayers:
-              point.layers ??
-              (from >= 0 && to >= 0
-                ? layers.slice(Math.min(from, to), Math.max(from, to) + 1)
-                : layers),
-          })
-        }
-      }
-    }
+    const { blockingSegments, blockingVias } = getExistingTraceBlockers({
+      input,
+      layers,
+      viaDiameter,
+    })
     for (const bus of buses) {
       this.phase = "assigning_sites"
       yield
+      const siteClearance = Math.max(clearance, viaClearance)
       const assignment = matchComponentDogboneViaSites([bus], {
         traceWidth,
-        clearance: Math.max(clearance, viaClearance),
+        clearance: siteClearance,
         viaDiameter,
         viaHoleDiameter: holeDiameter,
         holeToHoleClearance: holeClearance,
-        additionalObstacles: input.obstacles,
+        additionalObstacles: [
+          ...input.obstacles,
+          ...getBoardEdgeObstacles({
+            bounds: input.bounds,
+            boardEdgeClearance,
+            siteClearance,
+          }),
+        ],
         blockingSegments,
         blockingVias,
       })
@@ -346,8 +284,8 @@ export class DogboneFanoutSolver extends BaseSolver {
       { sourceTraceId, port, sourceLayer, targetLayer },
     ] of targets.entries()) {
       const via = sites.get(index)!
-      const dx = Math.abs(via.x - port.x),
-        dy = Math.abs(via.y - port.y)
+      const dx = Math.abs(via.x - port.x)
+      const dy = Math.abs(via.y - port.y)
       if (dx > 1e-6 && dy > 1e-6 && Math.abs(dx - dy) > 1e-6)
         throw new Error(
           "Dogbone fanout requires straight or 45-degree local escapes",
