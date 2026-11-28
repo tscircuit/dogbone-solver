@@ -16,12 +16,13 @@ export interface DogboneSolverCallbacks {
     error: string | null
   }) => void
 }
+
 import type {
-  GenericLocalAutorouter,
-  AutorouterEvent,
   AutorouterCompleteEvent,
   AutorouterErrorEvent,
+  AutorouterEvent,
   AutorouterProgressEvent,
+  GenericLocalAutorouter,
 } from "./generic-local-autorouter"
 import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
 /** Runs local dogbone steps asynchronously during PCB routing. Coordinates
@@ -83,14 +84,14 @@ export class DogboneAutorouter implements GenericLocalAutorouter {
     const traces = this.getTraces()
     return {
       ...this.params.input,
-      traces,
+      traces: [...(this.params.input.traces ?? []), ...traces],
       connections: this.params.input.connections.map((connection) => {
         const trace = traces.find(
-          (trace) => trace.connection_name === connection.name,
+          (candidate) => candidate.connection_name === connection.name,
         )
         if (!trace) return connection
-        const exit = trace.route.at(-1)!
-        if (exit.route_type !== "wire")
+        const exit = trace.route.at(-1)
+        if (exit?.route_type !== "wire")
           throw new Error("Dogbone fanout lost its exit")
         return {
           ...connection,
@@ -103,9 +104,22 @@ export class DogboneAutorouter implements GenericLocalAutorouter {
                     trace.connectsTo?.includes(point.pcb_port_id),
                 )
             if (!relocate) return point
-            if (connection.routingPcbGroupId)
-              return { ...point, x: exit.x, y: exit.y, layer: exit.layer }
-            const { pcb_port_id: _port, ...handoff } = point
+            const {
+              pcb_port_id: _port,
+              terminalVia: _terminalVia,
+              ...handoff
+            } = point
+            if (connection.routingPcbGroupId) {
+              return {
+                ...handoff,
+                ...(point.pcb_port_id
+                  ? { pcb_port_id: point.pcb_port_id }
+                  : {}),
+                x: exit.x,
+                y: exit.y,
+                layer: exit.layer,
+              }
+            }
             return {
               ...handoff,
               pointId: `${trace.pcb_trace_id}_exit`,
