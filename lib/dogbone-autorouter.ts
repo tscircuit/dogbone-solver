@@ -16,12 +16,13 @@ export interface DogboneSolverCallbacks {
     error: string | null
   }) => void
 }
+
 import type {
-  GenericLocalAutorouter,
-  AutorouterEvent,
   AutorouterCompleteEvent,
   AutorouterErrorEvent,
+  AutorouterEvent,
   AutorouterProgressEvent,
+  GenericLocalAutorouter,
 } from "./generic-local-autorouter"
 import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
 /** Runs local dogbone steps asynchronously during PCB routing. Coordinates
@@ -53,13 +54,20 @@ export class DogboneAutorouter implements GenericLocalAutorouter {
     })
   }
   private getTraces(): SimplifiedPcbTrace[] {
-    return this.solver.getOutput().map((trace) => {
-      const connection = this.params.input.connections.find((connection) =>
-        connection.pointsToConnect.some(
-          (point) =>
-            point.pcb_port_id && trace.connectsTo?.includes(point.pcb_port_id),
-        ),
+    return this.solver.getOutput().map((trace, index) => {
+      const indexedConnection = this.params.input.connections[index]
+      const connection = indexedConnection?.pointsToConnect.some(
+        (point) =>
+          point.pcb_port_id && trace.connectsTo?.includes(point.pcb_port_id),
       )
+        ? indexedConnection
+        : this.params.input.connections.find((candidate) =>
+            candidate.pointsToConnect.some(
+              (point) =>
+                point.pcb_port_id &&
+                trace.connectsTo?.includes(point.pcb_port_id),
+            ),
+          )
       if (!connection)
         throw new Error("Dogbone fanout lost its source connection")
       return {
