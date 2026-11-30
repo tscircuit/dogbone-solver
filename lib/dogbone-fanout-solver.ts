@@ -8,12 +8,21 @@ import { layer_ref, type PcbPort, type SourceTrace } from "circuit-json"
 import type { GraphicsObject } from "graphics-debug"
 import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
 import { getViaBoardLayers } from "./get-via-board-layers"
+import { matchSitesLeavingUnassignablePads } from "./match-sites-leaving-unassignable-pads"
 
 /** Serializable board-world points in mm: +X right, +Y up, +Z above,
  * right-handed. Pad placement/rotation/reflection has already been applied. */
 export interface DogboneFanoutSolverInput {
   input: SimpleRouteJson
   fanoutRoutingLayers?: string[]
+  /**
+   * When true, source pads without a legal adjacent via site (for example a
+   * BGA ball over a back-side capacitor pad) are left without a dogbone
+   * instead of failing the whole fanout. Every other pad still receives a
+   * mutually clear site; skipped pads stay on their connection for a
+   * downstream router. Defaults to false: any unassignable pad is an error.
+   */
+  allowUnassignedPads?: boolean
 }
 
 export interface DogboneFanoutTrace extends SimplifiedPcbTrace {
@@ -33,12 +42,16 @@ export class DogboneFanoutSolver extends BaseSolver {
     sourceTraceId?: SourceTrace["source_trace_id"]
   }[] = []
   private sites = new Map<number, { x: number; y: number }>()
+  /** Connection names left without a dogbone (allowUnassignedPads only). */
+  unassignedConnectionNames: string[] = []
   private traces: DogboneFanoutTrace[] = []
   private steps: Generator<void>
 
   constructor(public readonly params: DogboneFanoutSolverInput) {
     super()
-    this.MAX_ITERATIONS = params.input.connections.length * 2 + 10
+    // One step per bus, one per dogbone trace and, with allowUnassignedPads,
+    // one per pad placed singly: at most three per connection.
+    this.MAX_ITERATIONS = params.input.connections.length * 3 + 10
     this.steps = this.solveSteps()
   }
 
@@ -305,7 +318,7 @@ export class DogboneFanoutSolver extends BaseSolver {
     for (const bus of buses) {
       this.phase = "assigning_sites"
       yield
-      const assignment = matchComponentDogboneViaSites([bus], {
+      const rules: DogboneViaSiteGeometryRules = {
         traceWidth,
         clearance: Math.max(clearance, viaClearance),
         viaDiameter,
@@ -314,7 +327,21 @@ export class DogboneFanoutSolver extends BaseSolver {
         additionalObstacles: input.obstacles,
         blockingSegments,
         blockingVias,
-      })
+      }
+      let assignment = matchComponentDogboneViaSites([bus], rules)
+      if (
+        this.params.allowUnassignedPads &&
+        (!assignment || assignment.size !== bus.connections.length)
+      ) {
+        const requested = bus.connections
+        assignment = yield* matchSitesLeavingUnassignablePads({ bus, rules })
+        for (const connection of requested) {
+          if (!bus.connections.includes(connection))
+            this.unassignedConnectionNames.push(
+              input.connections[connection.connectionIndex]!.name,
+            )
+        }
+      }
       if (!assignment || assignment.size !== bus.connections.length)
         throw new Error(
           "No complete local dogbone assignment within clearance/search limits",
@@ -345,7 +372,12 @@ export class DogboneFanoutSolver extends BaseSolver {
       index,
       { sourceTraceId, port, sourceLayer, targetLayer },
     ] of targets.entries()) {
-      const via = sites.get(index)!
+      const via = sites.get(index)
+      if (!via) {
+        // Only allowUnassignedPads leaves a pad without a site.
+        if (this.params.allowUnassignedPads) continue
+        throw new Error("Dogbone site missing for an assigned pad")
+      }
       const dx = Math.abs(via.x - port.x),
         dy = Math.abs(via.y - port.y)
       if (dx > 1e-6 && dy > 1e-6 && Math.abs(dx - dy) > 1e-6)
