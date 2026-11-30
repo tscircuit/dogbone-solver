@@ -1,0 +1,44 @@
+<svg width="640" height="640" viewBox="0 0 640 640" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="white"/><g><rect data-type="rect" data-label="" data-x="0" data-y="0" x="149.37976060935802" y="344.0696409140371" width="255.930359085963" height="255.93035908596295" fill="rgba(200,40,40,0.3)" stroke="black" stroke-width="0.004688775510204082"/></g><circle data-type="circle" data-label="" data-x="0" data-y="0" cx="277.3449401523395" cy="472.03482045701855" r="42.6550598476605" fill="rgba(200,40,40,0.3)" stroke="black" stroke-width="0.004688775510204082"/><circle data-type="circle" data-label="" data-x="0.8" data-y="0" cx="447.96517954298156" cy="472.03482045701855" r="42.6550598476605" fill="rgba(200,40,40,0.3)" stroke="black" stroke-width="0.004688775510204082"/><circle data-type="circle" data-label="" data-x="0" data-y="0.8" cx="277.3449401523395" cy="301.4145810663765" r="42.6550598476605" fill="rgba(200,40,40,0.3)" stroke="black" stroke-width="0.004688775510204082"/><circle data-type="circle" data-label="" data-x="0.8" data-y="0.8" cx="447.96517954298156" cy="301.4145810663765" r="42.6550598476605" fill="rgba(200,40,40,0.3)" stroke="black" stroke-width="0.004688775510204082"/><text data-type="text" data-label="PAD OVER A BACK-SIDE PAD: no dogbone for any pad" data-x="-0.5" data-y="2" x="170.70729053318826" y="45.484221980413565" fill="#164e63" font-size="10.968443960826985" font-family="sans-serif" text-anchor="start" dominant-baseline="central">PAD OVER A BACK-SIDE PAD: no dogbone for any pad</text><g id="crosshair" style="display: none"><line id="crosshair-h" y1="0" y2="640" stroke="#666" stroke-width="0.5"/><line id="crosshair-v" x1="0" x2="640" stroke="#666" stroke-width="0.5"/><text id="coordinates" font-family="monospace" font-size="12" fill="#666"></text></g><script><![CDATA[
+              document.currentScript.parentElement.addEventListener('mousemove', (e) => {
+                const svg = e.currentTarget;
+                const rect = svg.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                const crosshair = svg.getElementById('crosshair');
+                const h = svg.getElementById('crosshair-h');
+                const v = svg.getElementById('crosshair-v');
+                const coords = svg.getElementById('coordinates');
+                
+                crosshair.style.display = 'block';
+                h.setAttribute('x1', '0');
+                h.setAttribute('x2', '640');
+                h.setAttribute('y1', y);
+                h.setAttribute('y2', y);
+                v.setAttribute('x1', x);
+                v.setAttribute('x2', x);
+                v.setAttribute('y1', '0');
+                v.setAttribute('y2', '640');
+
+                // Calculate real coordinates using inverse transformation
+                const matrix = {"a":213.2752992383025,"c":0,"e":277.3449401523395,"b":0,"d":-213.2752992383025,"f":472.03482045701855};
+                // Manually invert and apply the affine transform
+                // Since we only use translate and scale, we can directly compute:
+                // x' = (x - tx) / sx
+                // y' = (y - ty) / sy
+                const sx = matrix.a;
+                const sy = matrix.d;
+                const tx = matrix.e; 
+                const ty = matrix.f;
+                const realPoint = {
+                  x: (x - tx) / sx,
+                  y: (y - ty) / sy // Flip y back since we used negative scale
+                }
+                
+                coords.textContent = `(${realPoint.x.toFixed(2)}, ${realPoint.y.toFixed(2)})`;
+                coords.setAttribute('x', (x + 5).toString());
+                coords.setAttribute('y', (y - 5).toString());
+              });
+              document.currentScript.parentElement.addEventListener('mouseleave', () => {
+                document.currentScript.parentElement.getElementById('crosshair').style.display = 'none';
+              });
+            ]]></script></svg>
