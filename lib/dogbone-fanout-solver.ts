@@ -333,22 +333,22 @@ export class DogboneFanoutSolver extends BaseSolver {
         this.params.allowUnassignedPads &&
         (!assignment || assignment.size !== bus.connections.length)
       ) {
-        const requested = bus.connections
         assignment = yield* matchSitesLeavingUnassignablePads({ bus, rules })
-        for (const connection of requested) {
-          if (!bus.connections.includes(connection))
+        for (const connection of bus.connections) {
+          if (!assignment.has(connection.connectionIndex))
             this.unassignedConnectionNames.push(
               input.connections[connection.connectionIndex]!.name,
             )
         }
-      }
-      if (!assignment || assignment.size !== bus.connections.length)
+      } else if (!assignment || assignment.size !== bus.connections.length)
         throw new Error(
           "No complete local dogbone assignment within clearance/search limits",
         )
       for (const connection of bus.connections) {
         const connectionIndex = connection.connectionIndex
-        const via = assignment.get(connectionIndex)!
+        const via = assignment.get(connectionIndex)
+        // Only allowUnassignedPads leaves a pad without a site.
+        if (!via) continue
         sites.set(connectionIndex, via)
         blockingSegments.push({
           connectionIndex,

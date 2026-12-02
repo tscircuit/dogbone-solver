@@ -9,21 +9,6 @@ type ConnectionIndex = number
 type ViaSite = { x: number; y: number }
 type PreparedConnection = PreparedBus["connections"][number]
 
-/**
- * Search states per pad for the one exact attempt over the assignable pads.
- * The full search over every pad (fanout-solver's default, 100,000 states)
- * has already failed when this runs, so the retry is kept linear in the pad
- * count: a hopeless bus stays cheap, and on the H616 board the retry placed
- * both DDR packages (24 and 32 pads) within it.
- */
-const EXACT_ATTEMPT_SEARCH_STATES_PER_PAD = 20
-/**
- * Search states for placing one more pad beside the sites already granted.
- * Every other site is fixed then, so the search only walks that pad's own
- * handful of candidate sites; 64 states covers them with room to spare.
- */
-const SINGLE_PAD_SEARCH_STATES = 64
-
 /** How many statically legal sites each pad of the bus has, by connection. */
 function countSiteCandidates(params: {
   bus: PreparedBus
@@ -57,33 +42,33 @@ function compareByCandidateCount(
 
 /**
  * Sites for the pads of a bus when some of them may get none. Pads without a
- * statically legal site are dropped. The rest get one bounded exact attempt,
- * which keeps the preferred assignment whenever they are jointly
- * satisfiable; otherwise they are placed one at a time, most constrained
- * first, each clear of every site already granted, and a pad that no longer
- * fits is dropped too.
+ * statically legal site are dropped. The rest get one exact attempt, which
+ * keeps the preferred assignment whenever they are jointly satisfiable;
+ * otherwise they are placed one at a time, most constrained first, each clear
+ * of every site already granted, and a pad that no longer fits is dropped too.
  *
- * Narrows `bus.connections` to the pads that received a site and returns
- * those sites. Yields once per pad placed one at a time.
+ * Returns the sites of the pads that received one; a dropped pad has no entry.
+ * The bus is left unchanged. Yields once per pad placed one at a time.
  */
 export function* matchSitesLeavingUnassignablePads(params: {
   bus: PreparedBus
   rules: DogboneViaSiteGeometryRules
 }): Generator<void, Map<ConnectionIndex, ViaSite>> {
   const { bus, rules } = params
-  const requested = bus.connections
   const candidateCounts = countSiteCandidates(params)
-  const assignable = requested.filter(
+  const assignable = bus.connections.filter(
     (connection) => (candidateCounts.get(connection.connectionIndex) ?? 0) > 0,
   )
-  bus.connections = assignable
   if (assignable.length === 0) return new Map()
-  if (assignable.length < requested.length) {
-    const assignment = matchComponentDogboneViaSites([bus], {
-      ...rules,
-      maximumSearchStates:
-        EXACT_ATTEMPT_SEARCH_STATES_PER_PAD * assignable.length,
-    })
+  // A pad without a candidate makes the first search fail before it starts,
+  // so the pads that have one have not been searched yet. Search them with
+  // the same budget as a complete bus. When every pad has a candidate, that
+  // search has already run and failed.
+  if (assignable.length < bus.connections.length) {
+    const assignment = matchComponentDogboneViaSites(
+      [{ ...bus, connections: assignable }],
+      rules,
+    )
     if (assignment && assignment.size === assignable.length) return assignment
   }
   const granted = new Map<ConnectionIndex, ViaSite>()
@@ -92,12 +77,12 @@ export function* matchSitesLeavingUnassignablePads(params: {
     compareByCandidateCount({ first, second }, candidateCounts),
   )
   for (const connection of ordered) {
-    bus.connections = [...kept, connection]
-    const extended = matchComponentDogboneViaSites([bus], {
-      ...rules,
-      fixedViaPointsByConnectionIndex: granted,
-      maximumSearchStates: SINGLE_PAD_SEARCH_STATES,
-    })
+    // Every granted site is fixed, so this search only branches over the
+    // candidate sites of this one pad and needs no tighter budget.
+    const extended = matchComponentDogboneViaSites(
+      [{ ...bus, connections: [...kept, connection] }],
+      { ...rules, fixedViaPointsByConnectionIndex: granted },
+    )
     const site = extended?.get(connection.connectionIndex)
     if (site && extended?.size === kept.length + 1) {
       granted.set(connection.connectionIndex, site)
@@ -105,6 +90,5 @@ export function* matchSitesLeavingUnassignablePads(params: {
     }
     yield
   }
-  bus.connections = kept
   return granted
 }
