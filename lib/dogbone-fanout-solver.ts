@@ -1,5 +1,6 @@
 import { BaseSolver } from "@tscircuit/solver-utils"
 import {
+  getComponentDogboneViaSiteCandidates,
   matchComponentDogboneViaSites,
   type PreparedBus,
   type DogboneViaSiteGeometryRules,
@@ -7,6 +8,11 @@ import {
 import { layer_ref, type PcbPort, type SourceTrace } from "circuit-json"
 import type { GraphicsObject } from "graphics-debug"
 import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
+import {
+  getBoardOutlineBlockingSegments,
+  getExteriorOutlineCandidateBlockingVias,
+  isPointInsideBoardOutlineWithMargin,
+} from "./board-outline"
 import { getViaBoardLayers } from "./get-via-board-layers"
 import { matchSitesLeavingUnassignablePads } from "./match-sites-leaving-unassignable-pads"
 
@@ -315,12 +321,24 @@ export class DogboneFanoutSolver extends BaseSolver {
         }
       }
     }
+    const outline =
+      input.outline && input.outline.length >= 3 ? input.outline : undefined
+    const effectiveClearance = Math.max(clearance, viaClearance)
+    if (outline) {
+      blockingSegments.push(
+        ...getBoardOutlineBlockingSegments({
+          outline,
+          clearance: effectiveClearance,
+          boardEdgeClearance,
+        }),
+      )
+    }
     for (const bus of buses) {
       this.phase = "assigning_sites"
       yield
-      const rules: DogboneViaSiteGeometryRules = {
+      const baseRules: DogboneViaSiteGeometryRules = {
         traceWidth,
-        clearance: Math.max(clearance, viaClearance),
+        clearance: effectiveClearance,
         viaDiameter,
         viaHoleDiameter: holeDiameter,
         holeToHoleClearance: holeClearance,
@@ -328,6 +346,21 @@ export class DogboneFanoutSolver extends BaseSolver {
         blockingSegments,
         blockingVias,
       }
+      const rules: DogboneViaSiteGeometryRules = outline
+        ? {
+            ...baseRules,
+            blockingVias: [
+              ...blockingVias,
+              ...getExteriorOutlineCandidateBlockingVias({
+                candidates: getComponentDogboneViaSiteCandidates(
+                  [bus],
+                  baseRules,
+                ),
+                outline,
+              }),
+            ],
+          }
+        : baseRules
       let assignment = matchComponentDogboneViaSites([bus], rules)
       if (
         this.params.allowUnassignedPads &&
@@ -389,7 +422,8 @@ export class DogboneFanoutSolver extends BaseSolver {
         via.x < input.bounds.minX + margin ||
         via.x > input.bounds.maxX - margin ||
         via.y < input.bounds.minY + margin ||
-        via.y > input.bounds.maxY - margin
+        via.y > input.bounds.maxY - margin ||
+        (outline && !isPointInsideBoardOutlineWithMargin(via, outline, margin))
       )
         throw new Error("Dogbone via violates board-edge clearance")
       this.traces.push({
