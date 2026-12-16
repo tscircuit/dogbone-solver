@@ -8,6 +8,11 @@ import { layer_ref, type PcbPort, type SourceTrace } from "circuit-json"
 import type { GraphicsObject } from "graphics-debug"
 import type { SimpleRouteJson, SimplifiedPcbTrace } from "./types"
 import { getViaBoardLayers } from "./get-via-board-layers"
+import {
+  formatDogboneAssignmentDiagnostics,
+  matchClearanceDogboneViaSites,
+  shouldUseClearanceDogboneFallback,
+} from "./match-clearance-dogbone-via-sites"
 import { matchSitesLeavingUnassignablePads } from "./match-sites-leaving-unassignable-pads"
 
 /** Serializable board-world points in mm: +X right, +Y up, +Z above,
@@ -42,6 +47,7 @@ export class DogboneFanoutSolver extends BaseSolver {
     sourceTraceId?: SourceTrace["source_trace_id"]
   }[] = []
   private sites = new Map<number, { x: number; y: number }>()
+  private elbows = new Map<number, { x: number; y: number }>()
   /** Connection names left without a dogbone (allowUnassignedPads only). */
   unassignedConnectionNames: string[] = []
   private traces: DogboneFanoutTrace[] = []
@@ -105,11 +111,16 @@ export class DogboneFanoutSolver extends BaseSolver {
           fill: "orange",
         })),
       ],
-      lines: [...this.sites].map(([index, via]) => ({
-        points: [this.sources[index]!.port, via],
-        strokeColor: "orange",
-        strokeWidth: this.params.input.minTraceWidth,
-      })),
+      lines: [...this.sites].map(([index, via]) => {
+        const elbow = this.elbows.get(index)
+        return {
+          points: elbow
+            ? [this.sources[index]!.port, elbow, via]
+            : [this.sources[index]!.port, via],
+          strokeColor: "orange",
+          strokeWidth: this.params.input.minTraceWidth,
+        }
+      }),
     }
   }
 
@@ -196,10 +207,12 @@ export class DogboneFanoutSolver extends BaseSolver {
         const ys = [
           ...new Set(pads.map((pad) => Math.round(pad.center.y * 1e6) / 1e6)),
         ].sort((a, b) => a - b)
-        if (xs.length < 2 || ys.length < 2)
-          throw new Error("Dogbone fanout requires a two-dimensional pad grid")
         const pitch = (coordinates: number[]) =>
-          Math.min(...coordinates.slice(1).map((v, i) => v - coordinates[i]!))
+          coordinates.length >= 2
+            ? Math.min(
+                ...coordinates.slice(1).map((v, i) => v - coordinates[i]!),
+              )
+            : Number.POSITIVE_INFINITY
         bus = {
           busId: sourceObstacle.componentId!,
           componentId: sourceObstacle.componentId!,
@@ -240,6 +253,7 @@ export class DogboneFanoutSolver extends BaseSolver {
       return { sourceTraceId, port, sourceLayer, targetLayer }
     })
     const sites = this.sites
+    const elbows = this.elbows
     const blockingSegments: NonNullable<
       DogboneViaSiteGeometryRules["blockingSegments"]
     >[number][] = []
@@ -328,37 +342,99 @@ export class DogboneFanoutSolver extends BaseSolver {
         blockingSegments,
         blockingVias,
       }
-      let assignment = matchComponentDogboneViaSites([bus], rules)
-      if (
-        this.params.allowUnassignedPads &&
-        (!assignment || assignment.size !== bus.connections.length)
-      ) {
-        assignment = yield* matchSitesLeavingUnassignablePads({ bus, rules })
+      const isTwoDimensionalGrid =
+        bus.xCoordinates.length >= 2 && bus.yCoordinates.length >= 2
+      let assignment = isTwoDimensionalGrid
+        ? matchComponentDogboneViaSites([bus], rules)
+        : null
+      const useClearanceFallback =
+        (!assignment || assignment.size !== bus.connections.length) &&
+        shouldUseClearanceDogboneFallback({ bus, rules })
+      let fallbackResult:
+        | ReturnType<typeof matchClearanceDogboneViaSites>
+        | undefined
+      if (useClearanceFallback) {
+        fallbackResult = matchClearanceDogboneViaSites({
+          bus,
+          rules,
+          bounds: input.bounds,
+          boardEdgeClearance,
+          allowPartial: Boolean(this.params.allowUnassignedPads),
+        })
+        assignment = fallbackResult.placements
+          ? new Map(
+              [...fallbackResult.placements].map(([idx, placement]) => [
+                idx,
+                placement.via,
+              ]),
+            )
+          : null
+      }
+      if (this.params.allowUnassignedPads) {
+        if (
+          !useClearanceFallback &&
+          (!assignment || assignment.size !== bus.connections.length)
+        ) {
+          assignment = yield* matchSitesLeavingUnassignablePads({ bus, rules })
+        }
+        assignment ??= new Map()
         for (const connection of bus.connections) {
           if (!assignment.has(connection.connectionIndex))
             this.unassignedConnectionNames.push(
               input.connections[connection.connectionIndex]!.name,
             )
         }
-      } else if (!assignment || assignment.size !== bus.connections.length)
+      } else if (!assignment || assignment.size !== bus.connections.length) {
+        const diagnostics = formatDogboneAssignmentDiagnostics({
+          bus,
+          rules,
+          connectionNameByIndex: (idx) => input.connections[idx]!.name,
+          fallbackResult,
+        })
         throw new Error(
-          "No complete local dogbone assignment within clearance/search limits",
+          `No complete local dogbone assignment within clearance/search limits (${diagnostics})`,
         )
+      }
       for (const connection of bus.connections) {
         const connectionIndex = connection.connectionIndex
         const via = assignment.get(connectionIndex)
         // Only allowUnassignedPads leaves a pad without a site.
         if (!via) continue
         sites.set(connectionIndex, via)
-        blockingSegments.push({
-          connectionIndex,
-          segment: {
-            start: connection.sourcePoint,
-            end: via,
-            width: traceWidth,
-            layer: connection.sourceLayer,
-          },
-        })
+        const elbow = fallbackResult?.placements?.get(connectionIndex)?.elbow
+        if (elbow) {
+          elbows.set(connectionIndex, elbow)
+          blockingSegments.push(
+            {
+              connectionIndex,
+              segment: {
+                start: connection.sourcePoint,
+                end: elbow,
+                width: traceWidth,
+                layer: connection.sourceLayer,
+              },
+            },
+            {
+              connectionIndex,
+              segment: {
+                start: elbow,
+                end: via,
+                width: traceWidth,
+                layer: connection.sourceLayer,
+              },
+            },
+          )
+        } else {
+          blockingSegments.push({
+            connectionIndex,
+            segment: {
+              start: connection.sourcePoint,
+              end: via,
+              width: traceWidth,
+              layer: connection.sourceLayer,
+            },
+          })
+        }
         blockingVias.push({
           connectionIndex,
           center: via,
@@ -378,12 +454,16 @@ export class DogboneFanoutSolver extends BaseSolver {
         if (this.params.allowUnassignedPads) continue
         throw new Error("Dogbone site missing for an assigned pad")
       }
-      const dx = Math.abs(via.x - port.x),
-        dy = Math.abs(via.y - port.y)
-      if (dx > 1e-6 && dy > 1e-6 && Math.abs(dx - dy) > 1e-6)
-        throw new Error(
-          "Dogbone fanout requires straight or 45-degree local escapes",
-        )
+      const elbow = elbows.get(index)
+      const waypoints = elbow ? [port, elbow, via] : [port, via]
+      for (let stepIdx = 1; stepIdx < waypoints.length; stepIdx++) {
+        const dx = Math.abs(waypoints[stepIdx]!.x - waypoints[stepIdx - 1]!.x)
+        const dy = Math.abs(waypoints[stepIdx]!.y - waypoints[stepIdx - 1]!.y)
+        if (dx > 1e-6 && dy > 1e-6 && Math.abs(dx - dy) > 1e-6)
+          throw new Error(
+            "Dogbone fanout requires straight or 45-degree local escapes",
+          )
+      }
       const margin = viaDiameter / 2 + boardEdgeClearance
       if (
         via.x < input.bounds.minX + margin ||
@@ -405,6 +485,16 @@ export class DogboneFanoutSolver extends BaseSolver {
             layer: sourceLayer,
             width: traceWidth,
           },
+          ...(elbow
+            ? [
+                {
+                  route_type: "wire" as const,
+                  ...elbow,
+                  layer: sourceLayer,
+                  width: traceWidth,
+                },
+              ]
+            : []),
           { route_type: "wire", ...via, layer: sourceLayer, width: traceWidth },
           {
             route_type: "via",
