@@ -29,6 +29,27 @@ export interface DogboneFanoutTrace extends SimplifiedPcbTrace {
   source_trace_id?: SourceTrace["source_trace_id"]
 }
 
+function getBlockingViaSpanLayers(
+  point: { from_layer: string; to_layer: string; layers?: string[] },
+  layers: readonly string[],
+): readonly string[] {
+  const explicitIndices = (point.layers ?? [])
+    .map((layer) => layers.indexOf(layer))
+    .filter((index) => index >= 0)
+  if (explicitIndices.length > 0) {
+    return layers.slice(
+      Math.min(...explicitIndices),
+      Math.max(...explicitIndices) + 1,
+    )
+  }
+  const from = layers.indexOf(point.from_layer)
+  const to = layers.indexOf(point.to_layer)
+  if (from >= 0 && to >= 0) {
+    return layers.slice(Math.min(from, to), Math.max(from, to) + 1)
+  }
+  return layers
+}
+
 /** Local dogbone assignment, replayable without a Circuit or component tree.
  * Each step advances one component assignment or one validated escape trace. */
 export class DogboneFanoutSolver extends BaseSolver {
@@ -298,19 +319,11 @@ export class DogboneFanoutSolver extends BaseSolver {
         // The barrel still blocks every spanned layer when it also terminates
         // a segment. Logical endpoints alone do not describe its copper land.
         if (point.route_type === "via") {
-          const from = layers.indexOf(
-            point.from_layer as (typeof layers)[number],
-          )
-          const to = layers.indexOf(point.to_layer as (typeof layers)[number])
           blockingVias.push({
             connectionIndex,
             center: point,
             diameter: point.via_diameter ?? viaDiameter,
-            spanLayers:
-              point.layers ??
-              (from >= 0 && to >= 0
-                ? layers.slice(Math.min(from, to), Math.max(from, to) + 1)
-                : layers),
+            spanLayers: getBlockingViaSpanLayers(point, layers),
           })
         }
       }
